@@ -408,6 +408,7 @@ export function useScanSocket(): UseScanSocketReturn {
       forceNew: true,
       reconnection: true,
       reconnectionAttempts: 10,
+      withCredentials: true, // send cis-unlock cookie for engine auth
     })
     socketRef.current = socket
 

@@ -60,6 +60,83 @@ import { HUNT_RECON_RANGES_CAP, HUNT_SCHEDULE_JOURNAL_CAP, HUNT_SELECTED_MAX_CID
 import { getPresetRanges, CDN_PRESETS } from '../../src/lib/cdn-presets'
 
 const PORT = 3003
+// Security: the engine can start arbitrary scans and change stored settings
+// (Telegram token, schedules), so it must not be reachable by strangers.
+// - Binds to loopback by default; set SCAN_BIND_HOST=0.0.0.0 only behind a
+//   trusted reverse proxy / firewall, and then SCAN_ENGINE_TOKEN is required.
+// - When the dashboard PIN lock is enabled, socket clients must present the
+//   same `cis-unlock` cookie the dashboard sets (verified against the
+//   lock.secret row in the app SQLite DB, read-only).
+// - SCAN_ENGINE_TOKEN (optional shared secret) is accepted via socket
+//   handshake auth.token or the cis-unlock cookie value.
+const BIND_HOST = process.env.SCAN_BIND_HOST || '127.0.0.1'
+const ENGINE_TOKEN = process.env.SCAN_ENGINE_TOKEN || ''
+const REQUIRE_AUTH = process.env.SCAN_REQUIRE_AUTH === '1'
+const ALLOWED_ORIGINS = (process.env.SCAN_ALLOWED_ORIGINS || '')
+  .split(',').map((o) => o.trim()).filter(Boolean)
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost'])
+if (!LOOPBACK_HOSTS.has(BIND_HOST) && !ENGINE_TOKEN) {
+  console.error('[scan-service] refusing to bind non-loopback without SCAN_ENGINE_TOKEN set')
+  process.exit(1)
+}
+
+function safeEqualStr(a: string, b: string): boolean {
+  const ba = Buffer.from(a); const bb = Buffer.from(b)
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb)
+}
+
+function cookieValue(header: string | undefined, name: string): string {
+  if (!header) return ''
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=')
+    if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim())
+  }
+  return ''
+}
+
+let lockSecretCache: { value: string; at: number } = { value: '', at: 0 }
+function dashboardLockSecret(): string {
+  const now = Date.now()
+  if (now - lockSecretCache.at < 5000) return lockSecretCache.value
+  let value = ''
+  try {
+    // bun:sqlite is available because the engine runs under Bun (run.sh).
+    const { Database } = require('bun:sqlite') as typeof import('bun:sqlite')
+    const candidates: string[] = []
+    if (process.env.SCAN_DB_PATH) candidates.push(process.env.SCAN_DB_PATH)
+    const dbUrl = process.env.DATABASE_URL || ''
+    if (dbUrl.startsWith('file:')) {
+      const rel = dbUrl.slice('file:'.length)
+      candidates.push(path.resolve(process.cwd(), '../../prisma', rel))
+      candidates.push(path.resolve(process.cwd(), '../..', rel))
+    }
+    candidates.push(path.resolve(process.cwd(), '../../db/custom.db'))
+    for (const file of candidates) {
+      if (!fs.existsSync(file)) continue
+      const db = new Database(file, { readonly: true })
+      try {
+        const row = db.query("SELECT value FROM Setting WHERE key = 'lock.secret'").get() as { value?: string } | null
+        value = row?.value || ''
+      } finally { db.close() }
+      break
+    }
+  } catch (err) {
+    console.warn('[scan-service] could not read dashboard lock state:', err instanceof Error ? err.message : err)
+  }
+  lockSecretCache = { value, at: now }
+  return value
+}
+
+/** true when the handshake may use the engine */
+function engineAuthorized(headers: Record<string, string | string[] | undefined>, authToken: unknown): boolean {
+  const cookie = cookieValue(typeof headers.cookie === 'string' ? headers.cookie : undefined, 'cis-unlock')
+  const presented = [typeof authToken === 'string' ? authToken : '', cookie].filter(Boolean)
+  if (ENGINE_TOKEN) return presented.some((v) => safeEqualStr(v, ENGINE_TOKEN))
+  const secret = dashboardLockSecret()
+  if (secret) return !!cookie && safeEqualStr(cookie, secret)
+  // No PIN lock enabled and no engine token: local single-user mode.
+  return !REQUIRE_AUTH
+}
 const UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/98.0.4758.80 Safari/537.36'
 const MAX_IPS_PER_CIDR = 5_000_000n
@@ -1146,7 +1223,19 @@ async function flushQueueDigest(): Promise<void> {
 let job: Job | null = null
 const io = new Server<ClientToServerEvents, ServerToClientEvents>(createServer(), {
   path: '/',
-  cors: { origin: '*', methods: ['GET', 'POST'] },
+  cors: {
+    // same-origin by default (dashboard via gateway); extra origins only
+    // when explicitly configured. Non-browser clients send no Origin.
+    origin: (origin, cb) => {
+      if (!origin || ALLOWED_ORIGINS.includes(origin)) return cb(null, true)
+      try {
+        const { host } = new URL(origin)
+        return cb(null, host.startsWith('localhost:') || host.startsWith('127.0.0.1:'))
+      } catch { return cb(null, false) }
+    },
+    methods: ['GET', 'POST'],
+    credentials: true,
+  },
   pingTimeout: 60_000,
   pingInterval: 25_000,
   // bun's engine.io websocket layer hard-crashes (silent segfault) on some
@@ -4707,6 +4796,11 @@ function resetWarpScan(): WarpScanState | null {
 
 // ------------------------------------------------------------------ server
 const httpServer = createServer((req, res) => {
+  if (!engineAuthorized(req.headers, req.headers['x-engine-token'])) {
+    res.writeHead(401, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: false, error: 'unauthorized' }))
+    return
+  }
   res.writeHead(200, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify({
     ok: true,
@@ -4730,6 +4824,11 @@ setTimeout(() => void refreshHuntRecon(), 2000)
 setInterval(() => {
   if (Date.now() - recon.updatedAt > RECON_TTL_MS) void refreshHuntRecon()
 }, 15 * 60_000)
+
+io.use((socket, next) => {
+  if (engineAuthorized(socket.handshake.headers, socket.handshake.auth?.token)) return next()
+  return next(new Error('unauthorized'))
+})
 
 io.on('connection', (socket) => {
   // v7.0 integration — socket.io serializes a MISSING ack argument to null over
@@ -5079,6 +5178,6 @@ httpServer.on('error', (err: NodeJS.ErrnoException) => {
   console.error('[scan-service] httpServer error:', err)
 })
 
-httpServer.listen(PORT, () => {
-  console.log(`[scan-service] listening on :${PORT}`)
+httpServer.listen(PORT, BIND_HOST, () => {
+  console.log(`[scan-service] listening on ${BIND_HOST}:${PORT}`)
 })
