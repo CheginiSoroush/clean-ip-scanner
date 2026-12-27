@@ -148,6 +148,12 @@ cd mini-services/scan-service && ./run.sh
 | Scan engine | 3003 | Bun + socket.io, started via `run.sh`  |
 | Gateway     | 81   | Optional Caddy front proxy             |
 
+> 🔒 The scan engine binds to `127.0.0.1` by default and, when the dashboard
+> PIN lock is enabled, requires the dashboard unlock cookie. To expose it
+> beyond loopback set `SCAN_BIND_HOST=0.0.0.0` **and** a long random
+> `SCAN_ENGINE_TOKEN` (the engine refuses non-loopback binds without one);
+> `SCAN_ALLOWED_ORIGINS` adds extra CORS origins if ever needed.
+
 > 📖 Step-by-step illustrated guide: **[the Handbook](https://cheginisoroush.github.io/clean-ip-scanner/)**
 
 ## 🔧 Scripts
