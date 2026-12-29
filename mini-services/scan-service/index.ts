@@ -58,6 +58,8 @@ import type {
 } from '../../src/lib/scan-protocol'
 import { HUNT_RECON_RANGES_CAP, HUNT_SCHEDULE_JOURNAL_CAP, HUNT_SELECTED_MAX_CIDRS, WARP_CUSTOM_RANGES_CAP, WARP_HISTORY_FOUND_CAP, WARP_HISTORY_MAX_RUNS, WARP_RANGE_RE, WARP_RANGES, WARP_UDP_PORTS } from '../../src/lib/scan-protocol'
 import { getPresetRanges, CDN_PRESETS } from '../../src/lib/cdn-presets'
+import { cidrStringTouchesPrivate, httpUrlTargetsPrivate, ipIsPrivate, urlHostnameLiteral } from '../../src/lib/private-ranges'
+import { RateLimiter } from '../../src/lib/rate-limit'
 
 const PORT = 3003
 // Security: the engine can start arbitrary scans and change stored settings
@@ -79,6 +81,23 @@ if (!LOOPBACK_HOSTS.has(BIND_HOST) && !ENGINE_TOKEN) {
   console.error('[scan-service] refusing to bind non-loopback without SCAN_ENGINE_TOKEN set')
   process.exit(1)
 }
+
+// ---- 2nd security audit round: private-target blocking + rate limits --------
+/**
+ * EXPOSED — the engine is reachable from beyond this machine, either because
+ * it binds a non-loopback interface or because a reverse proxy (the bundled
+ * Caddyfile proxies /?XTransformPort=3003 to the loopback engine) fronts it.
+ * In that mode private/metadata targets (RFC1918, CGNAT, loopback, link-local
+ * 169.254.0.0/16 — which carries the cloud metadata endpoints —, ULA, …)
+ * must never be scanned or probed: the tool must not become an internal
+ * network scanner or an SSRF pivot.
+ * SCAN_ALLOW_PRIVATE_TARGETS=1 is the explicit, documented opt-out for
+ * trusted local (home-LAN) use — see the README security section.
+ */
+const SCAN_EXPOSED = process.env.SCAN_EXPOSED === '1'
+const ALLOW_PRIVATE_TARGETS = process.env.SCAN_ALLOW_PRIVATE_TARGETS === '1'
+const EXPOSED = !LOOPBACK_HOSTS.has(BIND_HOST) || SCAN_EXPOSED
+const BLOCK_PRIVATE_TARGETS = EXPOSED && !ALLOW_PRIVATE_TARGETS
 
 function safeEqualStr(a: string, b: string): boolean {
   const ba = Buffer.from(a); const bb = Buffer.from(b)
@@ -1041,7 +1060,32 @@ async function persistScanToNext(
 }
 
 /** best-effort completion webhook (Telegram/Discord/generic) */
+const webhookSendLimiter = new RateLimiter()
 async function sendWebhook(url: string, payload: Record<string, unknown>): Promise<boolean> {
+  // security: the notify URL is user-supplied — while network-exposed it must
+  // never point at private/metadata space (SSRF guard, DNS-resolved)
+  if (BLOCK_PRIVATE_TARGETS) {
+    const guard = await httpUrlTargetsPrivate(url)
+    if (!guard.ok) {
+      log(
+        'warn',
+        `🛡️ وب‌هوک رد شد: ${guard.reason ?? 'هدف خصوصی'} — موتور در معرض شبکه است`,
+        `🛡️ Webhook rejected: ${guard.reason ?? 'private target'} — engine is network-exposed`,
+      )
+      return false
+    }
+  }
+  // rate limit outgoing webhooks globally (notifications fire once per finished
+  // scan, so a generous ceiling never clips legitimate traffic)
+  const rl = webhookSendLimiter.allow('outgoing-webhook', 120, 60 * 60_000)
+  if (!rl.ok) {
+    log(
+      'warn',
+      `⏳ ارسال وب‌هوک به‌طور موقت محدود شده است — ${Math.ceil(rl.retryAfterMs / 1000)}s صبر کنید`,
+      `⏳ Outgoing webhook rate-limited — retry in ${Math.ceil(rl.retryAfterMs / 1000)}s`,
+    )
+    return false
+  }
   try {
     const res = await fetch(url, {
       method: 'POST',
@@ -1397,7 +1441,25 @@ async function startScan(
 
   try {
     // Phase 1: generating
-    const rangeLines = collectRanges(cfg)
+    let rangeLines = collectRanges(cfg)
+    // security: when the engine is network-exposed, drop any CIDR that touches
+    // private/metadata space — before a single packet leaves the machine
+    if (BLOCK_PRIVATE_TARGETS && rangeLines.length > 0) {
+      const kept: string[] = []
+      let blockedPrivate = 0
+      for (const line of rangeLines) {
+        if (cidrStringTouchesPrivate(line)) blockedPrivate++
+        else kept.push(line)
+      }
+      rangeLines = kept
+      if (blockedPrivate > 0) {
+        log(
+          'warn',
+          `🛡️ ${blockedPrivate} رنج خصوصی/متادیتا رد شد — موتور در معرض شبکه است (برای استفاده محلی مطمئن: SCAN_ALLOW_PRIVATE_TARGETS=1)`,
+          `🛡️ ${blockedPrivate} private/metadata range(s) rejected — engine is network-exposed (trusted local use: set SCAN_ALLOW_PRIVATE_TARGETS=1)`,
+        )
+      }
+    }
     if (rangeLines.length === 0) {
       job.error = 'هیچ رنج معتبری وارد نشده است'
       log('error', job.error, 'No valid ranges provided')
@@ -1565,6 +1627,10 @@ async function xrayProbe(req: XrayProbeRequest): Promise<XrayProbeResult> {
   const fail = (error: string): XrayProbeResult => ({ ok: false, ...base, error, totalMs: Date.now() - t0 })
   const t0 = Date.now()
   if (net.isIP(base.ip) === 0) return fail('invalid ip')
+  // security: never probe internal/metadata addresses while network-exposed
+  if (BLOCK_PRIVATE_TARGETS && ipIsPrivate(base.ip)) {
+    return fail('private target blocked — engine is network-exposed (SCAN_ALLOW_PRIVATE_TARGETS=1 for trusted local use)')
+  }
 
   // 1) plain TCP timing
   const tcp = await tcping(base.ip, port, Math.min(timeoutMs, 4000))
@@ -3463,13 +3529,84 @@ async function cfTraceProbe(ip: string, port: number, timeoutMs: number): Promis
  * the socket ack serialises whatever is passed, and acking a Promise would
  * deliver `{}` to the client instead of the real state.
  */
+/** ack for a rate-limited hunt start — the honest "nothing happened" snapshot */
+function huntRateLimitedState(): GoogleHuntState {
+  const snap = huntSnapshot()
+  if (snap) return snap
+  return {
+    running: false,
+    finished: false,
+    stopped: false,
+    tested: 0,
+    healthy: 0,
+    blocked: 0,
+    dead: 0,
+    planned: 0,
+    wave: 0,
+    target: 0,
+    hardCap: 0,
+    host: '',
+    port: 443,
+    startedAt: null,
+    elapsedMs: 0,
+    ipsPerSecond: 0,
+    healthyIps: [],
+    recent: [],
+    tcpAlive: 0,
+    verified: 0,
+    hotBlocks: [],
+    verify: 0,
+    provider: 'all',
+    perProvider: freshPerProvider(),
+  }
+}
+
 function startGoogleHunt(raw?: Partial<GoogleHuntSettings>, opts?: { auto?: boolean }): GoogleHuntState {
   if (hunt && hunt.state.running) return huntSnapshot()!
   const settings = normalizeHuntSettings(raw)
   exploitCache = null
+  // security: when the engine is network-exposed, custom + selected hunt
+  // ranges touching private/metadata space are dropped BEFORE pool build.
+  // selectedCidrs/selectedLabels stay index-aligned by filtering both with
+  // the same predicate.
+  let customCidrs = settings.customCidrs ?? []
+  let selectedCidrs = settings.selectedCidrs ?? []
+  let selectedLabels: string[] | undefined = settings.selectedLabels
+  if (BLOCK_PRIVATE_TARGETS && (customCidrs.length > 0 || selectedCidrs.length > 0)) {
+    const customKept = customCidrs.filter((c) => !cidrStringTouchesPrivate(c))
+    const customBlocked = customCidrs.length - customKept.length
+    if (customBlocked > 0) {
+      log(
+        'warn',
+        `🛡️ ${customBlocked} رنج خصوصی/متادیتا از شکار حذف شد — موتور در معرض شبکه است`,
+        `🛡️ ${customBlocked} private/metadata hunt range(s) dropped — engine is network-exposed`,
+      )
+    }
+    const selKept: string[] = []
+    const labelKept: string[] = []
+    let selBlocked = 0
+    selectedCidrs.forEach((entry, i) => {
+      if (cidrStringTouchesPrivate(entry)) {
+        selBlocked++
+        return
+      }
+      selKept.push(entry)
+      labelKept.push(selectedLabels?.[i] ?? '')
+    })
+    if (selBlocked > 0) {
+      log(
+        'warn',
+        `🛡️ ${selBlocked} رنج انتخابی خصوصی/متادیتا از شکار حذف شد — موتور در معرض شبکه است`,
+        `🛡️ ${selBlocked} private/metadata selected hunt range(s) dropped — engine is network-exposed`,
+      )
+    }
+    customCidrs = customKept
+    selectedCidrs = selKept
+    selectedLabels = selectedLabels ? labelKept : undefined
+  }
   // hunt v6.0 — parse the user's custom CIDR ranges ONCE per hunt; the entries
   // are already validated/canonical so parseCIDR cannot fail here
-  customPool = settings.customCidrs.map((c) => parseCIDR(c)).filter((r): r is CidrRange => r !== null)
+  customPool = customCidrs.map((c) => parseCIDR(c)).filter((r): r is CidrRange => r !== null)
   // hunt v6.1 — parse the range-checklist allow-list ONCE per hunt (v4 entries
   // via parseCIDR, v6 via parseCidr6 — both already validated/canonicalized in
   // normalizeHuntSettings). A non-empty selectedPool REPLACES the provider pool
@@ -3478,14 +3615,14 @@ function startGoogleHunt(raw?: Partial<GoogleHuntSettings>, opts?: { auto?: bool
   // v7.0 — each entry rides its per-index ISP label: settings.selectedCidrs is
   // already EXACTLY aligned with settings.selectedLabels by normalizeHuntSettings
   // (same accepted/deduped sequence), so map index i = label index i.
-  selectedPool = (settings.selectedCidrs ?? [])
+  selectedPool = selectedCidrs
     .map((entry, i): { r: CidrRange; isV6: boolean; isp?: string } | null => {
       if (entry.includes(':')) {
         const p6 = parseCidr6(entry)
-        return p6 ? { r: parsed6ToRange(p6), isV6: true, isp: settings.selectedLabels?.[i] || undefined } : null
+        return p6 ? { r: parsed6ToRange(p6), isV6: true, isp: selectedLabels?.[i] || undefined } : null
       }
       const r = parseCIDR(entry)
-      return r ? { r, isV6: false, isp: settings.selectedLabels?.[i] || undefined } : null
+      return r ? { r, isV6: false, isp: selectedLabels?.[i] || undefined } : null
     })
     .filter((e): e is { r: CidrRange; isV6: boolean; isp?: string } => e !== null)
   // prebuilt exploration pool (uniform weight w=3 like custom) — with provider
@@ -4506,6 +4643,20 @@ function normalizeWarpRanges(raw?: unknown): string[] {
     out.push(cidr)
     if (out.length >= WARP_CUSTOM_RANGES_CAP) break // silently drop beyond cap
   }
+  // security: while the engine is network-exposed, custom WARP /24s touching
+  // private/metadata space are dropped (all-custom rejection falls back to the
+  // canonical WARP_RANGES — never an internal-LAN scan)
+  if (BLOCK_PRIVATE_TARGETS && out.length > 0) {
+    const kept = out.filter((cidr) => !cidrStringTouchesPrivate(cidr))
+    if (kept.length !== out.length) {
+      log(
+        'warn',
+        `🛡️ ${out.length - kept.length} رنج خصوصی/متادیتا از اسکن WARP حذف شد — موتور در معرض شبکه است`,
+        `🛡️ ${out.length - kept.length} private/metadata WARP range(s) dropped — engine is network-exposed`,
+      )
+    }
+    return kept
+  }
   return out
 }
 
@@ -4850,10 +5001,30 @@ io.on('connection', (socket) => {
       return fn(...a)
     })
   }) as typeof socket.on
+  // security: per-socket fixed-window rate limits on the work events. A rogue
+  // or looping client can no longer spam scan/hunt/warp starts, probes or
+  // webhook tests; state-acking events answer with the unchanged snapshot so
+  // the UI stays consistent.
+  const limiter = new RateLimiter()
+  const rl = (name: string, limit: number): boolean => {
+    const r = limiter.allow(name, limit, 60_000)
+    if (!r.ok) {
+      log(
+        'warn',
+        `⏳ تعداد درخواست زیاد — «${name}» را ${Math.ceil(r.retryAfterMs / 1000)} ثانیه دیگر امتحان کنید`,
+        `⏳ Rate limited: too many «${name}» requests — retry in ${Math.ceil(r.retryAfterMs / 1000)}s`,
+      )
+    }
+    return r.ok
+  }
   socket.on('scan:start', (cfg) => {
+    if (!rl('scan:start', 4)) return
     startScan(cfg ?? {})
   })
-  socket.on('scan:stop', () => stopScan())
+  socket.on('scan:stop', () => {
+    if (!rl('scan:stop', 12)) return
+    stopScan()
+  })
   socket.on('scan:state', (cb) => {
     cb({
       running: !!(job && !job.summary),
@@ -4866,11 +5037,28 @@ io.on('connection', (socket) => {
   socket.on('auto-scan:state', (cb) => cb(autoSnapshot()))
   socket.on('auto-scan:set', (payload: AutoScanSetPayload, ack) => {
     try {
+      if (!rl('auto-scan:set', 10)) {
+        ack(autoSnapshot())
+        return
+      }
       const enabled = !!payload?.enabled
       const intervalMinutes = clampInt(payload?.intervalMinutes, AUTO_MIN_INTERVAL_MIN, AUTO_MAX_INTERVAL_MIN, auto.intervalMinutes)
       if (payload?.config) auto.config = normalizeConfig(payload.config)
       if (payload?.notifyUrl != null) {
-        auto.notifyUrl = String(payload.notifyUrl).trim().slice(0, 500)
+        const url = String(payload.notifyUrl).trim().slice(0, 500)
+        // security: reject private/metadata IP-literal webhook targets up
+        // front while network-exposed (the async DNS-based guard runs at send
+        // time in sendWebhook — this catches the literal case instantly)
+        const literal = BLOCK_PRIVATE_TARGETS && url ? urlHostnameLiteral(url) : ''
+        if (literal && ipIsPrivate(literal)) {
+          log(
+            'warn',
+            `🛡️ آدرس وب‌هوک خصوصی رد شد: ${literal} — موتور در معرض شبکه است`,
+            `🛡️ Private webhook URL rejected: ${literal} — engine is network-exposed`,
+          )
+        } else {
+          auto.notifyUrl = url
+        }
       }
       auto.intervalMinutes = intervalMinutes
       auto.enabled = enabled && !!auto.config
@@ -4890,6 +5078,10 @@ io.on('connection', (socket) => {
     }
   })
   socket.on('auto-scan:notify-test', (url, ack) => {
+    if (!rl('auto-scan:notify-test', 4)) {
+      ack({ ok: false, error: 'rate_limited' })
+      return
+    }
     const u = typeof url === 'string' ? url.trim().slice(0, 500) : ''
     if (!u || !/^https?:\/\//i.test(u)) {
       ack({ ok: false, error: 'invalid url' })
@@ -4911,6 +5103,10 @@ io.on('connection', (socket) => {
   })
   socket.on('telegram:set', (payload, ack) => {
     try {
+      if (!rl('telegram:set', 10)) {
+        ack(autoSnapshot())
+        return
+      }
       if (payload?.token != null) auto.telegramToken = String(payload.token).trim().slice(0, 200)
       if (payload?.chatId != null) auto.telegramChatId = String(payload.chatId).trim().slice(0, 100)
       if (payload?.digest === true || payload?.digest === false) {
@@ -4926,6 +5122,10 @@ io.on('connection', (socket) => {
     }
   })
   socket.on('telegram:test', async (ack) => {
+    if (!rl('telegram:test', 3)) {
+      ack({ ok: false, error: 'rate_limited' })
+      return
+    }
     if (!auto.telegramToken || !auto.telegramChatId) {
       ack({ ok: false, error: 'not configured' })
       return
@@ -4946,6 +5146,10 @@ io.on('connection', (socket) => {
   })
   socket.on('queue:add', (payload, ack) => {
     try {
+      if (!rl('queue:add', 10)) {
+        ack(queueSnapshot())
+        return
+      }
       const cfg = normalizeConfig(payload?.config ?? {})
       const label = String(payload?.label ?? '').trim().slice(0, 80) || presetLabelFa(cfg.preset)
       const item: QueueItem = {
@@ -5058,6 +5262,10 @@ io.on('connection', (socket) => {
     }
   })
   socket.on('xray:probe', (payload: XrayProbeRequest, ack) => {
+    if (!rl('xray:probe', 20)) {
+      ack({ ok: false, ip: String(payload?.ip ?? ''), host: 'speed.cloudflare.com', port: 443, error: 'rate_limited — retry in a moment' })
+      return
+    }
     void xrayProbe(payload ?? { ip: '', port: 443, host: 'speed.cloudflare.com' })
       .then((r) => {
         if (r.ok) {
@@ -5078,12 +5286,18 @@ io.on('connection', (socket) => {
   socket.on('ping:rtt', (cb) => cb(Date.now()))
   // ----- standalone Google-friendly IP hunter (independent of the scan pipeline) -----
   socket.on('google-hunt:start', (payload, ack) => {
+    if (!rl('google-hunt:start', 3)) {
+      ack(huntRateLimitedState())
+      return
+    }
     ack(startGoogleHunt(payload ?? undefined))
   })
   socket.on('google-hunt:stop', (ack) => {
+    if (!rl('google-hunt:stop', 12)) return
     ack(stopGoogleHunt())
   })
   socket.on('google-hunt:reset', (ack) => {
+    if (!rl('google-hunt:reset', 6)) return
     ack(resetGoogleHunt())
   })
   socket.on('google-hunt:state', (cb) => cb(huntSnapshot()))
@@ -5092,6 +5306,10 @@ io.on('connection', (socket) => {
   // ack MUST stay synchronous (same trap as hunt:start) — the real refresh
   // runs async and pushes updates via the google-hunt:recon broadcast
   socket.on('google-hunt:recon:refresh', (ack) => {
+    if (!rl('google-hunt:recon:refresh', 4)) {
+      ack(reconSnapshot())
+      return
+    }
     void refreshHuntRecon()
     ack(reconSnapshot())
   })
@@ -5100,6 +5318,10 @@ io.on('connection', (socket) => {
   // fully sync so the client receives the fresh snapshot, never a serialized Promise
   socket.on('hunt-schedule:set', (payload, ack) => {
     try {
+      if (!rl('hunt-schedule:set', 10)) {
+        if (typeof ack === 'function') ack(huntScheduleSnapshot())
+        return
+      }
       if (typeof ack === 'function') ack(setHuntSchedule(payload))
     } catch {
       // never crash the engine on a malformed client — best-effort snapshot
@@ -5113,9 +5335,14 @@ io.on('connection', (socket) => {
   })
   // ----- WARP endpoint scanner (hunt v6.2 — WireGuard UDP probing) -----
   socket.on('warp:start', (payload, ack) => {
+    if (!rl('warp:start', 3)) {
+      ack(warpScanSnapshot())
+      return
+    }
     ack(startWarpScan(payload ?? undefined))
   })
   socket.on('warp:stop', (ack) => {
+    if (!rl('warp:stop', 12)) return
     ack(stopWarpScan())
   })
   socket.on('warp:reset', (ack) => {
@@ -5124,9 +5351,27 @@ io.on('connection', (socket) => {
   socket.on('warp:state', (cb) => cb(warpScanSnapshot()))
   socket.on('check:ips', (payload: IpCheckPayload, ack) => {
     try {
-      const ips = (Array.isArray(payload?.ips) ? payload.ips : [])
+      if (!rl('check:ips', 12)) {
+        ack([])
+        return
+      }
+      let ips = (Array.isArray(payload?.ips) ? payload.ips : [])
         .filter((ip): ip is string => typeof ip === 'string' && net.isIP(ip) !== 0)
         .slice(0, 50)
+      // security: never run the health check against internal/metadata IPs
+      // while the engine is network-exposed
+      if (BLOCK_PRIVATE_TARGETS && ips.length > 0) {
+        const allowed = ips.filter((ip) => !ipIsPrivate(ip))
+        const dropped = ips.length - allowed.length
+        if (dropped > 0) {
+          log(
+            'warn',
+            `🛡️ ${dropped} IP خصوصی/متادیتا از بررسی سلامت حذف شد — موتور در معرض شبکه است`,
+            `🛡️ ${dropped} private/metadata IP(s) dropped from the health check — engine is network-exposed`,
+          )
+        }
+        ips = allowed
+      }
       const port = clampInt(payload?.port, 1, 65535, 443)
       const pingCount = clampInt(payload?.pingCount, 1, 6, 3)
       const timeoutMs = clampInt(payload?.timeoutMs, 200, 5000, 1500)

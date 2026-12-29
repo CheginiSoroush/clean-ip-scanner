@@ -154,6 +154,20 @@ cd mini-services/scan-service && ./run.sh
 > `SCAN_ENGINE_TOKEN` (the engine refuses non-loopback binds without one);
 > `SCAN_ALLOWED_ORIGINS` adds extra CORS origins if ever needed.
 
+### 🛡️ Hardening (second security audit)
+
+| Env var                    | Default | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| -------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SCAN_EXPOSED`             | off     | Declare that a reverse proxy (e.g. the bundled Caddyfile routes `/?XTransformPort=3003` to the loopback engine) makes the engine reachable from the network — enables the private-target guard without changing the bind.                                                                                                                                                                                                                                              |
+| `SCAN_ALLOW_PRIVATE_TARGETS` | off   | **Explicit opt-out for trusted local use.** While the engine is network-exposed (non-loopback bind or `SCAN_EXPOSED=1`), every scan/probe target that touches private or metadata space (RFC1918, CGNAT, loopback, link-local `169.254.0.0/16` — cloud metadata —, ULA, multicast, …) is rejected — across scan CIDRs, hunt custom/selected ranges, WARP custom ranges, Xray probes and IP health checks. Set `=1` on a trusted home LAN to scan your own router/NAS as before. |
+| `PRISMA_LOG_QUERY`         | off     | Opt in to Prisma query logging. Queries are printed as events WITHOUT bound parameter values — the Telegram bot token, Cloudflare API token and lock secret never reach the logs. |
+
+Also in this round:
+
+- **Rate limits** — the engine throttles scan/hunt/warp/probe/webhook socket events per client (e.g. `scan:start` 4/min), and outgoing webhooks globally (120/h). `POST /api/webhook-test` is limited to 10 req/min per client IP.
+- **`/api/sub` requires auth** — the subscription feed now needs `?token=…` (the Saved Configs tab shows/copies the tokenized link; the ↻ button rotates the token). A valid unlock cookie also works from the dashboard browser. **Breaking change:** old un-tokenized links return `401` — rotate once from the dashboard.
+- **Lock guard fails closed** — if the PIN-lock machinery errors, guarded API routes answer `503` instead of letting a DB hiccup swing the gate open.
+
 > 📖 Step-by-step illustrated guide: **[the Handbook](https://cheginisoroush.github.io/clean-ip-scanner/)**
 
 ## 🔧 Scripts
