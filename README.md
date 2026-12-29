@@ -32,6 +32,13 @@
   <img src="docs/assets/demo.gif" alt="Clean IP Scanner in action" width="860" />
 </p>
 
+
+## 📑 Contents
+
+[Handbook](#-handbook-github-pages) · [Screenshots](#-screenshots) · [Features](#-features) ·
+[Architecture](#-architecture) · [Getting started](#-getting-started) ·
+[Security](#-security) · [Scripts](#-scripts) · [Project structure](#-project-structure)
+
 ## 📖 Handbook (GitHub Pages)
 
 The full illustrated user manual — setup, first scan, hunt scheduler, WARP,
@@ -154,7 +161,48 @@ cd mini-services/scan-service && ./run.sh
 > `SCAN_ENGINE_TOKEN` (the engine refuses non-loopback binds without one);
 > `SCAN_ALLOWED_ORIGINS` adds extra CORS origins if ever needed.
 
-### 🛡️ Hardening (second security audit)
+## 🔐 Security
+
+This tool scans networks and stores your Telegram/Cloudflare credentials, so it is
+**local-first by default** and hardened for the case where you deliberately expose it:
+
+- **Loopback by default** — the scan engine binds `127.0.0.1` only. A non-loopback
+  bind is refused unless a long random `SCAN_ENGINE_TOKEN` is set, and socket
+  clients must then present that token (or the dashboard unlock cookie).
+- **PIN lock** — an optional 4–8 digit dashboard PIN (stored salted+hashed, never
+  in plain text). While enabled, API routes and the engine socket require the
+  httpOnly `cis-unlock` cookie, and the lock guard **fails closed** (`503`) if
+  its machinery errors instead of opening the gate.
+- **Private/metadata target blocking** — when the engine is network-exposed
+  (non-loopback bind or `SCAN_EXPOSED=1` behind a reverse proxy), scan/probe
+  targets touching private or cloud-metadata space are rejected, so the scanner
+  cannot be turned into an internal-network or SSRF tool. Trusted home-LAN use
+  can opt out explicitly with `SCAN_ALLOW_PRIVATE_TARGETS=1`.
+- **Rate limits** — scan/hunt/WARP/probe/webhook events are throttled per client,
+  outgoing webhooks are capped globally, and `POST /api/webhook-test` is limited
+  per client IP.
+- **Authenticated subscription feed** — `/api/sub` requires a token (shown and
+  rotatable in the Saved Configs tab) or a valid unlock cookie; legacy
+  un-tokenized links return `401`.
+- **Secrets stay out of logs** — Prisma query logging is off by default and,
+  when enabled, never prints bound parameter values.
+- **Gateway allowlist** — the bundled Caddyfile only proxies the engine port
+  (`XTransformPort=3003`); it cannot be used to reach other localhost services.
+  Engine CORS is same-origin/localhost unless `SCAN_ALLOWED_ORIGINS` is set.
+
+<div dir="rtl">
+
+### 🔐 امنیت (خلاصه فارسی)
+
+موتور اسکن به‌صورت پیش‌فرض فقط روی `127.0.0.1` گوش می‌دهد و بدون توکن روی شبکه باز
+نمی‌شود. قفل PIN داشبورد اختیاری است و هنگام خطا در را باز نمی‌کند. وقتی موتور در
+معرض شبکه باشد، اسکن رنج‌های خصوصی و متادیتای ابری بلاک می‌شود تا ابزار اسکن داخلی
+شبکه نشود؛ برای استفاده مطمئن خانگی مسیر صریح وجود دارد. محدودیت نرخ، احراز هویت
+لینک اشتراک `/api/sub` و بیرون‌ماندن توکن‌ها از لاگ هم فعال‌اند.
+
+</div>
+
+### 🛡️ Hardening reference (environment variables)
 
 | Env var                    | Default | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | -------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -169,6 +217,16 @@ Also in this round:
 - **Lock guard fails closed** — if the PIN-lock machinery errors, guarded API routes answer `503` instead of letting a DB hiccup swing the gate open.
 
 > 📖 Step-by-step illustrated guide: **[the Handbook](https://cheginisoroush.github.io/clean-ip-scanner/)**
+
+### ✅ Exposing it beyond your machine — checklist
+
+1. Enable the dashboard PIN lock.
+2. Keep the engine on loopback behind the Caddy gateway, or set
+   `SCAN_BIND_HOST=0.0.0.0` **with** a long random `SCAN_ENGINE_TOKEN`.
+3. If a reverse proxy makes the engine reachable, set `SCAN_EXPOSED=1` so the
+   private-target guard turns on.
+4. Copy the tokenized `/api/sub` link from Saved Configs; rotate it if shared.
+5. Put TLS in front (the gateway is plain HTTP) before any internet exposure.
 
 ## 🔧 Scripts
 
