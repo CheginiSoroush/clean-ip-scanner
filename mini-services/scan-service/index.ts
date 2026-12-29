@@ -120,6 +120,9 @@ function dashboardLockSecret(): string {
   let value = ''
   try {
     // bun:sqlite is available because the engine runs under Bun (run.sh).
+    // Synchronous require on purpose: this hot path stays sync (5s cache)
+    // and the Bun-only module must never load under other runtimes.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { Database } = require('bun:sqlite') as typeof import('bun:sqlite')
     const candidates: string[] = []
     if (process.env.SCAN_DB_PATH) candidates.push(process.env.SCAN_DB_PATH)
