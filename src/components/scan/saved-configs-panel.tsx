@@ -3,13 +3,14 @@
 /**
  * SavedConfigsPanel — the user's saved VLESS/VMess configs + their subscription.
  *
- * The subscription URL (/api/sub) serves every saved config as a base64 feed
- * that V2rayNG/Hiddify/etc. can import. Rows support per-config copy/delete;
- * the whole store can be wiped with a confirm dialog. Fetch + mutations follow
- * the FavoritesPanel patterns (TanStack Query + sonner toasts).
+ * The subscription URL (/api/sub?token=…) serves every saved config as a
+ * base64 feed that V2rayNG/Hiddify/etc. can import — the token (managed via
+ * /api/sub/token, rotated from here) gates the endpoint. Rows support
+ * per-config copy/delete; the whole store can be wiped with a confirm
+ * dialog. Fetch + mutations follow the FavoritesPanel patterns (TanStack
+ * Query + sonner toasts).
  */
 
-import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { formatDistanceToNow } from 'date-fns'
 import { faIR, enUS } from 'date-fns/locale'
@@ -59,6 +60,12 @@ interface ConfigsResponse {
   configs: ConfigItem[]
 }
 
+/** GET/POST /api/sub/token — the subscription link credential */
+interface SubTokenResponse {
+  token: string
+  url: string
+}
+
 /** proto badge colors — vless emerald / vmess teal (no indigo/blue) */
 const PROTO_CLS: Record<string, string> = {
   vless: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
@@ -68,12 +75,28 @@ const PROTO_CLS: Record<string, string> = {
 export function SavedConfigsPanel() {
   const { t, num, lang, dir } = useI18n()
   const qc = useQueryClient()
-  // SSR-safe origin read — the panel only mounts after hydration (inactive tabs stay unmounted),
-  // the same pattern the share dialog uses
-  const subUrl = useMemo(
-    () => (typeof window !== 'undefined' ? `${window.location.origin}/api/sub` : ''),
-    [],
-  )
+  // v2 security audit — /api/sub now requires a per-install token; the
+  // dashboard fetches (and lazily provisions) it from /api/sub/token and
+  // shows the full tokenized URL. POST rotates it when a link leaked.
+  const subToken = useQuery<SubTokenResponse>({
+    queryKey: ['sub-token'],
+    queryFn: () => fetchJson<SubTokenResponse>('/api/sub/token'),
+    retry: false,
+  })
+  const subUrl = subToken.data?.url ?? ''
+
+  const rotateToken = useMutation({
+    mutationFn: async () => {
+      const res = await fetch('/api/sub/token', { method: 'POST' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      return (await res.json()) as SubTokenResponse
+    },
+    onSuccess: (d) => {
+      qc.setQueryData(['sub-token'], d)
+      toast.success(t('sub.regen.ok'))
+    },
+    onError: () => toast.error(t('sub.regen.fail')),
+  })
 
   const list = useQuery<ConfigsResponse>({
     queryKey: ['saved-configs'],
@@ -211,6 +234,25 @@ export function SavedConfigsPanel() {
             spellCheck={false}
             className="h-11 min-w-0 flex-1 font-mono text-xs sm:h-9"
           />
+          <TooltipProvider delayDuration={120}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="icon"
+                  className="h-11 shrink-0 size-9 text-muted-foreground hover:text-teal-600 dark:hover:text-teal-400 sm:h-9"
+                  onClick={() => rotateToken.mutate()}
+                  disabled={rotateToken.isPending || subToken.isError}
+                  aria-label={t('sub.regen.aria')}
+                >
+                  <RefreshCw className={cn('size-3.5', rotateToken.isPending && 'animate-spin')} aria-hidden />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent dir={dir} className="text-[10px]">
+                {t('sub.regen')}
+              </TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
           <Button
             variant="outline"
             size="sm"
@@ -222,7 +264,9 @@ export function SavedConfigsPanel() {
             {t('sub.copy')}
           </Button>
         </div>
-        <p className="mt-1.5 text-[10px] text-muted-foreground">{t('sub.hint')}</p>
+        <p className="mt-1.5 text-[10px] text-muted-foreground">
+          {subToken.isLoading ? t('sub.loading') : t('sub.hint')}
+        </p>
       </div>
 
       {/* ---------- error ---------- */}

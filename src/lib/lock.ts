@@ -78,8 +78,12 @@ export async function lockGuard(): Promise<NextResponse | null> {
     if (!state.enabled || state.unlocked) return null
     return NextResponse.json({ error: 'locked' }, { status: 423 })
   } catch {
-    // if the lock machinery itself fails, never hard-block the app
-    return null
+    // SECURITY (fail-closed, 2nd audit round): when the lock machinery itself
+    // fails we cannot PROVE the dashboard is unlocked — deny instead of
+    // letting a transient DB error swing the gate open. Every guarded route
+    // talks to the same DB right after the guard anyway, so a broken DB fails
+    // those requests regardless; failing closed just changes 500 → 503.
+    return NextResponse.json({ error: 'lock_unavailable' }, { status: 503 })
   }
 }
 
