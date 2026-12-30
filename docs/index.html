@@ -39,6 +39,7 @@
       <a href="#hunt"><span class="t-fa">زمان‌بان شکار</span><span class="t-en">Hunt</span></a>
       <a href="#warp"><span class="t-fa">WARP</span><span class="t-en">WARP</span></a>
       <a href="#telegram"><span class="t-fa">تلگرام</span><span class="t-en">Telegram</span></a>
+      <a href="#security"><span class="t-fa">امنیت</span><span class="t-en">Security</span></a>
       <a href="#faq"><span class="t-fa">سؤالات</span><span class="t-en">FAQ</span></a>
       <a class="nav__open-item" href="https://github.com/CheginiSoroush/clean-ip-scanner" target="_blank" rel="noopener" data-app-link><span class="t-fa">🚀 اجرای اسکنر</span><span class="t-en">🚀 Open the app</span></a>
       <a class="nav__gh-item" href="https://github.com/CheginiSoroush/clean-ip-scanner" target="_blank" rel="noopener">GitHub ↗</a>
@@ -368,12 +369,38 @@ bun install</code></pre>
     </div>
   </section>
 
-  <!-- CH 8 -->
-  <section class="chapter reveal" id="faq">
+  <!-- CH 8 SECURITY -->
+  <section class="chapter reveal" id="security">
     <div class="chapter__num" aria-hidden="true">08</div>
     <div class="chapter__grid chapter__grid--wide">
       <div>
         <span class="chip"><span class="t-fa">فصل هشتم</span><span class="t-en">Chapter 8</span></span>
+        <h2><span class="t-fa">🔐 امنیت و انتشار امن</span><span class="t-en">🔐 Security &amp; safe exposure</span></h2>
+        <ul class="checklist">
+          <li><span class="t-fa">موتور اسکن به‌صورت پیش‌فرض فقط روی <code>127.0.0.1</code> گوش می‌دهد؛ بایند عمومی بدون <code>SCAN_ENGINE_TOKEN</code> اصلاً بالا نمی‌آید.</span><span class="t-en">The scan engine binds <code>127.0.0.1</code> by default; a public bind refuses to start without <code>SCAN_ENGINE_TOKEN</code>.</span></li>
+          <li><span class="t-fa">قفل PIN داشبورد: رمز با نمک و هش ذخیره می‌شود، کوکی httpOnly است و خطای داخلی قفل را باز نمی‌کند (fail-closed با 503).</span><span class="t-en">Dashboard PIN lock: salted+hashed, httpOnly cookie, and internal errors never open the gate (fail-closed, 503).</span></li>
+          <li><span class="t-fa">وقتی موتور در شبکه منتشر است (<code>SCAN_EXPOSED=1</code> یا بایند غیرلوکال)، رنج‌های خصوصی و متادیتای ابری (مثل 169.254.169.254) بلاک می‌شوند؛ برای LAN خانگی مطمئن <code>SCAN_ALLOW_PRIVATE_TARGETS=1</code> راه خروج مستند است.</span><span class="t-en">When exposed (<code>SCAN_EXPOSED=1</code> or a non-loopback bind), private ranges and cloud metadata (e.g. 169.254.169.254) are blocked; <code>SCAN_ALLOW_PRIVATE_TARGETS=1</code> is the documented opt-out for a trusted home LAN.</span></li>
+          <li><span class="t-fa">محدودیت نرخ روی اسکن، شکار، WARP، پروب و وب‌هوک‌ها؛ سکرت‌ها دیگر در لاگ Prisma چاپ نمی‌شوند.</span><span class="t-en">Rate limits on scan, hunt, WARP, probes and webhooks; secrets no longer appear in Prisma logs.</span></li>
+          <li><span class="t-fa">لینک اشتراک <code>/api/sub</code> توکن می‌خواهد؛ لینک‌های قدیمی بدون توکن 401 می‌گیرند — لینک توکن‌دار تازه را از تب Saved Configs بگیرید و هر وقت خواستید بچرخانیدش.</span><span class="t-en"><code>/api/sub</code> requires a token; legacy un-tokenized links get 401 — copy the new tokenized link from the Saved Configs tab and rotate it anytime.</span></li>
+        </ul>
+        <h3 class="t-fa">چک‌لیست انتشار امن</h3><h3 class="t-en">Safe-exposure checklist</h3>
+        <ul class="checklist">
+          <li><span class="t-fa">قفل PIN را روشن کنید.</span><span class="t-en">Turn the PIN lock on.</span></li>
+          <li><span class="t-fa">موتور را لوکال پشت Caddy نگه دارید، یا <code>SCAN_ENGINE_TOKEN</code> بگذارید.</span><span class="t-en">Keep the engine loopback-behind-Caddy, or set <code>SCAN_ENGINE_TOKEN</code>.</span></li>
+          <li><span class="t-fa">هنگام انتشار در شبکه <code>SCAN_EXPOSED=1</code> را فعال کنید.</span><span class="t-en">Set <code>SCAN_EXPOSED=1</code> when network-exposed.</span></li>
+          <li><span class="t-fa">فقط از لینک اشتراک توکن‌دار استفاده کنید.</span><span class="t-en">Use only the tokenized subscription link.</span></li>
+          <li><span class="t-fa">قبل از انتشار اینترنتی، TLS بگذارید.</span><span class="t-en">Put TLS in front before any internet exposure.</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- CH 9 -->
+  <section class="chapter reveal" id="faq">
+    <div class="chapter__num" aria-hidden="true">09</div>
+    <div class="chapter__grid chapter__grid--wide">
+      <div>
+        <span class="chip"><span class="t-fa">فصل نهم</span><span class="t-en">Chapter 9</span></span>
         <h2><span class="t-fa">عیب‌یابی و سؤالات پرتکرار</span><span class="t-en">Troubleshooting &amp; FAQ</span></h2>
 
         <h3 class="t-fa">عیب‌یابی</h3><h3 class="t-en">Troubleshooting</h3>
